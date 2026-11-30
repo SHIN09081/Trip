@@ -1,0 +1,23 @@
+{
+  "name": "우리의 여행 지도",
+  "short_name": "여행 지도",
+  "start_url": "/Trip/",
+  "scope": "/Trip/",
+  "display": "standalone",
+  "background_color": "#FFF9FA",
+  "theme_color": "#FFF9FA",
+  "icons": [
+    {
+      "src": "icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
