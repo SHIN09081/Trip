@@ -15,6 +15,8 @@
   <script src="https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/canvas-confetti@1.9.3/dist/confetti.browser.min.js"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
   <style>
     @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+KR:wght@400;500;600;700&display=swap');
 
@@ -201,7 +203,11 @@
               </button>
             </div>
             <p class="leading-relaxed text-gray-500">
-              화면에서 추가한 추억은 브라우저에 임시 저장돼요. GitHub Pages에 영구 반영하려면 <strong>데이터 복사</strong>를 눌러 <code class="px-1 py-0.5 bg-white rounded text-rose-600">INITIAL_MEMORIES</code>에 붙여넣으세요.
+              추가한 추억은 <strong class="text-rose-600">실시간으로 동기화</strong>돼 다른 기기에서도 바로 볼 수 있어요. 언제든 <strong>데이터 복사</strong>로 기록을 백업해 <code class="px-1 py-0.5 bg-white rounded text-rose-600">INITIAL_MEMORIES</code>에 남겨둘 수도 있답니다.
+            </p>
+            <p id="sync-status" class="flex items-center gap-1.5 text-gray-400">
+              <span class="w-1.5 h-1.5 rounded-full bg-amber-400 inline-block"></span>
+              <span>실시간 연결을 준비 중이에요…</span>
             </p>
           </div>
         </div>
@@ -478,6 +484,35 @@
     ];
 
     // =========================================================
+    // Firebase 실시간 DB 설정 (Cloud Firestore)
+    // =========================================================
+    const FIREBASE_CONFIG = {
+      apiKey: "AIzaSyDekmk9KRZ3_NTu7gbwG5eVU6GSBzKMCJk",
+      authDomain: "couple-trip-map.firebaseapp.com",
+      projectId: "couple-trip-map",
+      storageBucket: "couple-trip-map.firebasestorage.app",
+      messagingSenderId: "289809367339",
+      appId: "1:289809367339:web:b9a51a815adff734ee856e"
+    };
+
+    let firestoreDb = null;
+    let memoriesRef = null;
+    let seedMetaRef = null;
+    let syncing = false;
+    let seedInProgress = false;
+
+    try {
+      if (typeof firebase !== 'undefined') {
+        const fbApp = (firebase.apps && firebase.apps.length) ? firebase.app() : firebase.initializeApp(FIREBASE_CONFIG);
+        firestoreDb = firebase.firestore(fbApp);
+        memoriesRef = firestoreDb.collection('memories');
+        seedMetaRef = firestoreDb.collection('meta').doc('seed');
+      }
+    } catch (err) {
+      console.warn('Firebase 초기화 실패:', err);
+    }
+
+    // =========================================================
     // 앱 상태 관리
     // =========================================================
     const STORAGE_KEY = 'couple_korea_map_memories_v1';
@@ -501,6 +536,133 @@
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(memories));
       } catch (e) {}
+    }
+
+    // =========================================================
+    // 실시간 동기화 도우미
+    // =========================================================
+    function setSyncStatus(state) {
+      const el = document.getElementById('sync-status');
+      if (!el) return;
+      const dot = el.querySelector('span');
+      const label = el.querySelectorAll('span')[1];
+      if (!dot || !label) return;
+      if (state === 'live') {
+        dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block';
+        label.textContent = '다른 기기와 실시간으로 연결되어 있어요.';
+      } else if (state === 'offline') {
+        dot.className = 'w-1.5 h-1.5 rounded-full bg-rose-400 inline-block';
+        label.textContent = '지금은 이 기기에만 저장되고 있어요.';
+      } else {
+        dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-400 inline-block';
+        label.textContent = '실시간 연결을 준비 중이에요…';
+      }
+    }
+
+    function memorySortKey(m) {
+      return m.startDate || m.date || '';
+    }
+
+    function sortMemories(list) {
+      return list.slice().sort((a, b) => {
+        const byDate = memorySortKey(b).localeCompare(memorySortKey(a));
+        if (byDate !== 0) return byDate;
+        return (b.createdAtMs || 0) - (a.createdAtMs || 0);
+      });
+    }
+
+    function refreshViews() {
+      if (mapRendered) updateMapColors();
+      renderRegionList();
+      const detailOpen = !document.getElementById('detail-view').classList.contains('hidden');
+      const mainShown = !document.getElementById('main-app').classList.contains('hidden');
+      if (mainShown && detailOpen && activeRegion) {
+        openRegionDetail(activeRegion);
+      }
+    }
+
+    // 사진을 Firestore 문서에 넣을 수 있게 작게 압축 (가로/세로 900px, JPEG 0.75)
+    function compressImage(file, maxSize = 900, quality = 0.75) {
+      return new Promise((resolve) => {
+        const reader = new FileReader();
+        reader.onerror = () => resolve(null);
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => resolve(null);
+          img.onload = () => {
+            let { width, height } = img;
+            if (!width || !height) return resolve(null);
+            if (width > maxSize || height > maxSize) {
+              const ratio = Math.min(maxSize / width, maxSize / height);
+              width = Math.round(width * ratio);
+              height = Math.round(height * ratio);
+            }
+            const canvas = document.createElement('canvas');
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, width, height);
+            ctx.drawImage(img, 0, 0, width, height);
+            resolve(canvas.toDataURL('image/jpeg', quality));
+          };
+          img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    // Firestore가 비어 있을 때 최초 1회만 기존 추억 9건 시드
+    async function seedInitialMemories() {
+      if (!firestoreDb || !memoriesRef || !seedMetaRef || seedInProgress) return;
+      seedInProgress = true;
+      try {
+        const meta = await seedMetaRef.get();
+        if (meta.exists) return;
+        const batch = firestoreDb.batch();
+        const now = Date.now();
+        INITIAL_MEMORIES.forEach((m, idx) => {
+          const payload = Object.assign({}, m, { createdAtMs: now - (INITIAL_MEMORIES.length - idx) * 1000 });
+          const docId = m.id || ('m_' + (now - INITIAL_MEMORIES.length + idx));
+          batch.set(memoriesRef.doc(docId), payload);
+        });
+        batch.set(seedMetaRef, { seeded: true, seededAt: now });
+        await batch.commit();
+      } catch (err) {
+        console.warn('기존 추억 시드 실패:', err);
+        showToast('기존 추억을 올리는 중 문제가 생겼어요.');
+      } finally {
+        seedInProgress = false;
+      }
+    }
+
+    function startRealtimeSync() {
+      if (!memoriesRef) {
+        setSyncStatus('offline');
+        return;
+      }
+      setSyncStatus('pending');
+      memoriesRef.onSnapshot((snapshot) => {
+        if (snapshot.empty) {
+          // 처음 한 번만 기존 추억을 시드한다 (삭제한 기록이 되살아나지 않게 meta로 확인)
+          seedInitialMemories();
+          setSyncStatus('live');
+          return;
+        }
+        const list = [];
+        snapshot.forEach((docSnap) => {
+          list.push(Object.assign({}, docSnap.data(), { id: docSnap.id }));
+        });
+        memories = sortMemories(list);
+        syncing = true;
+        saveMemories();
+        setSyncStatus('live');
+        refreshViews();
+      }, (err) => {
+        console.warn('실시간 동기화 오류:', err);
+        setSyncStatus('offline');
+        showToast('실시간 연결에 문제가 있어 요청을 다시 확인해 주세요.');
+      });
     }
 
     function showToast(msg) {
@@ -860,11 +1022,24 @@
       deleteModal.classList.add('hidden');
     });
 
-    document.getElementById('confirm-delete-btn').addEventListener('click', () => {
+    document.getElementById('confirm-delete-btn').addEventListener('click', async () => {
       if (!pendingDeleteId) return;
-      memories = memories.filter(m => m.id !== pendingDeleteId);
+      const targetId = pendingDeleteId;
       pendingDeleteId = null;
       deleteModal.classList.add('hidden');
+
+      if (memoriesRef) {
+        try {
+          await memoriesRef.doc(targetId).delete();
+          showToast('추억이 삭제되었어요.');
+        } catch (err) {
+          console.warn('삭제 실패:', err);
+          showToast('삭제하지 못했어요. 잠시 후 다시 시도해 주세요.');
+        }
+        return;
+      }
+
+      memories = memories.filter(m => m.id !== targetId);
       saveMemories();
       updateMapColors();
       renderRegionList();
@@ -914,7 +1089,7 @@
     document.getElementById('detail-add-btn').addEventListener('click', () => openAddModal(activeRegion));
     document.getElementById('close-modal-btn').addEventListener('click', () => modal.classList.add('hidden'));
 
-    document.getElementById('add-memory-form').addEventListener('submit', (e) => {
+    document.getElementById('add-memory-form').addEventListener('submit', async (e) => {
       e.preventDefault();
       const region = regionSelect.value;
       const startDate = startDateInput.value;
@@ -923,38 +1098,69 @@
       const title = document.getElementById('mem-title').value.trim();
       const note = document.getElementById('mem-note').value.trim();
       const photoFile = document.getElementById('mem-photo').files[0];
+      const submitBtn = e.target.querySelector('button[type="submit"]');
+      const originalLabel = submitBtn ? submitBtn.textContent : '';
 
-      const commitMemory = (imageData) => {
-        memories.unshift({
-          id: 'm_' + Date.now(),
-          region,
-          startDate,
-          endDate: endDate && endDate > startDate ? endDate : '',
-          place,
-          title,
-          note,
-          emoji: '💖',
-          gradient: 'from-rose-200 via-pink-100 to-amber-100',
-          imageData
-        });
-        saveMemories();
-        updateMapColors();
-        renderRegionList();
-        if (activeRegion === region || !document.getElementById('detail-view').classList.contains('hidden')) {
-          openRegionDetail(region);
-        }
+      const setBusy = (busy, label) => {
+        if (!submitBtn) return;
+        submitBtn.disabled = busy;
+        submitBtn.textContent = busy ? label : originalLabel;
+        submitBtn.classList.toggle('opacity-70', busy);
+      };
+
+      setBusy(true, photoFile ? '사진 압축하는 중...' : '저장하는 중...');
+
+      let imageData = '';
+      if (photoFile) {
+        const compressed = await compressImage(photoFile);
+        imageData = compressed || '';
+      }
+
+      const docId = 'm_' + Date.now();
+      const memory = {
+        id: docId,
+        region,
+        startDate,
+        endDate: endDate && endDate > startDate ? endDate : '',
+        place,
+        title,
+        note,
+        emoji: '💖',
+        gradient: 'from-rose-200 via-pink-100 to-amber-100',
+        imageData,
+        createdAtMs: Date.now()
+      };
+
+      const finishOk = () => {
         e.target.reset();
+        const photoInput = document.getElementById('mem-photo');
+        if (photoInput) photoInput.value = '';
         modal.classList.add('hidden');
+        setBusy(false);
         showToast(`${region} 지도가 예쁘게 색칠되었어요!`);
       };
 
-      if (photoFile) {
-        const reader = new FileReader();
-        reader.onload = () => commitMemory(reader.result);
-        reader.readAsDataURL(photoFile);
-      } else {
-        commitMemory(null);
+      if (memoriesRef) {
+        try {
+          await memoriesRef.doc(docId).set(memory);
+          finishOk();
+          return;
+        } catch (err) {
+          console.warn('추억 저장 실패:', err);
+          setBusy(false);
+          showToast('저장하지 못했어요. 짧은 영상 링크나 작은 사진으로 다시 시도해 주세요.');
+          return;
+        }
       }
+
+      memories.unshift(memory);
+      saveMemories();
+      updateMapColors();
+      renderRegionList();
+      if (activeRegion === region || !document.getElementById('detail-view').classList.contains('hidden')) {
+        openRegionDetail(region);
+      }
+      finishOk();
     });
 
     // 데이터 복사 버튼 (GitHub 정적 코드 반영용)
@@ -973,6 +1179,11 @@
         showToast('추억 데이터가 클립보드에 복사되었어요!');
       }
     });
+
+    // =========================================================
+    // 실시간 동기화 시작 (Firestore memories 컬렉션 구독)
+    // =========================================================
+    startRealtimeSync();
 
     if (typeof lucide !== 'undefined') {
       lucide.createIcons();
